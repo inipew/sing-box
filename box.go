@@ -601,8 +601,8 @@ func (s *Box) preStart() error {
 		return err
 	}
 	err = s.startComponents(adapter.StartStateStart,
-		boxComponent{"outbound", s.outbound},
 		boxComponent{"dns-transport", s.dnsTransport},
+		boxComponent{"outbound", s.outbound},
 		boxComponent{"network", s.network},
 		boxComponent{"connection", s.connection},
 		boxComponent{s.httpClientService.Name(), s.httpClientService},
