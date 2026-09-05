@@ -171,7 +171,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	if outboundHandler, isHandler := outbound.(adapter.ConnectionHandler); isHandler {
 		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
 	} else {
-		r.connection.NewConnection(ctx, outbound, conn, metadata, onClose)
+		r.connection.NewConnection(ctx, connectionDialer(chain), conn, metadata, onClose)
 	}
 	return nil
 }
@@ -184,7 +184,11 @@ func resolveOutbound(outbound adapter.Outbound, metadata *adapter.InboundContext
 		if !isGroup {
 			break
 		}
-		outbound = group.Selected(network)
+		if metadataGroup, withMetadata := group.(adapter.OutboundGroupWithMetadata); withMetadata {
+			outbound = metadataGroup.SelectedFor(metadata)
+		} else {
+			outbound = group.Selected(network)
+		}
 		if outbound == nil {
 			return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", group.Tag())
 		}
@@ -199,6 +203,18 @@ func resolveOutbound(outbound adapter.Outbound, metadata *adapter.InboundContext
 	return chain, nil
 }
 
+// connectionDialer returns the outermost group that fails over between its members while
+// dialing, or the selected outbound if there is none.
+func connectionDialer(chain []adapter.Outbound) adapter.Outbound {
+	for _, outbound := range chain {
+		group, isFailoverGroup := outbound.(adapter.OutboundGroupWithFailover)
+		if isFailoverGroup && group.DialFailover() {
+			return outbound
+		}
+	}
+	return chain[len(chain)-1]
+}
+
 func outboundRequiresIP(outbound adapter.Outbound, metadata *adapter.InboundContext) bool {
 	switch outbound := outbound.(type) {
 	case adapter.FlowOutbound:
@@ -211,14 +227,7 @@ func outboundRequiresIP(outbound adapter.Outbound, metadata *adapter.InboundCont
 }
 
 func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {
-	var removers []func()
-	for _, outbound := range chain {
-		group, isGroup := outbound.(adapter.OutboundGroup)
-		if !isGroup {
-			continue
-		}
-		removers = append(removers, group.AttachConnection(closer))
-	}
+	removers := attachConnection(chain, closer)
 	if len(removers) == 0 {
 		return onClose
 	}
@@ -227,6 +236,22 @@ func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.Clo
 			remove()
 		}
 	})
+}
+
+func attachConnection(chain []adapter.Outbound, closer io.Closer) []func() {
+	var removers []func()
+	for i, outbound := range chain {
+		group, isGroup := outbound.(adapter.OutboundGroup)
+		if !isGroup {
+			continue
+		}
+		removers = append(removers, group.AttachConnection(closer))
+		metadataGroup, withMetadata := group.(adapter.OutboundGroupWithMetadata)
+		if withMetadata && i+1 < len(chain) {
+			removers = append(removers, metadataGroup.TrackSelected(chain[i+1]))
+		}
+	}
+	return removers
 }
 
 func (r *Router) RoutePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {

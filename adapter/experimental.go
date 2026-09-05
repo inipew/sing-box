@@ -160,6 +160,21 @@ type OutboundGroup interface {
 	AttachConnection(closer io.Closer) (detach func())
 }
 
+// OutboundGroupWithMetadata is implemented by groups whose selection depends on the connection.
+type OutboundGroupWithMetadata interface {
+	OutboundGroup
+	SelectedFor(metadata *InboundContext) Outbound
+	// TrackSelected counts a routed connection against the selected member until release is called.
+	TrackSelected(selected Outbound) (release func())
+}
+
+// OutboundGroupWithFailover is implemented by groups that try several members for one
+// connection. TCP connections must be dialed through the group instead of its selected member.
+type OutboundGroupWithFailover interface {
+	OutboundGroup
+	DialFailover() bool
+}
+
 type URLTestGroup interface {
 	OutboundGroup
 	URLTest(ctx context.Context) (map[string]uint16, error)

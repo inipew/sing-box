@@ -13282,6 +13282,45 @@
           "type": "object",
           "properties": {
             "type": {
+              "const": "fallback"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "outbounds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "url": {
+              "type": "string"
+            },
+            "interval": {
+              "$ref": "#/$defs/Duration"
+            },
+            "idle_timeout": {
+              "$ref": "#/$defs/Duration"
+            },
+            "timeout": {
+              "$ref": "#/$defs/Duration"
+            },
+            "fallback_delay": {
+              "$ref": "#/$defs/Duration"
+            },
+            "interrupt_exist_connections": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
               "const": "http"
             },
             "tag": {
@@ -13959,6 +13998,45 @@
             },
             "realm": {
               "$ref": "#/$defs/Hysteria2Realm"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "load-balance"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "outbounds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "strategy": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "interval": {
+              "$ref": "#/$defs/Duration"
+            },
+            "idle_timeout": {
+              "$ref": "#/$defs/Duration"
+            },
+            "timeout": {
+              "$ref": "#/$defs/Duration"
+            },
+            "interrupt_exist_connections": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -15972,6 +16050,9 @@
               "maximum": 65535
             },
             "idle_timeout": {
+              "$ref": "#/$defs/Duration"
+            },
+            "timeout": {
               "$ref": "#/$defs/Duration"
             },
             "interrupt_exist_connections": {

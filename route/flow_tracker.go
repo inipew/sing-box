@@ -53,20 +53,19 @@ func (t *multiFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
 }
 
 type flowInterrupter struct {
-	groups   []adapter.OutboundGroup
+	chain    []adapter.Outbound
 	removers []func()
 	closed   bool
 }
 
 func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
-	groups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.OutboundGroup, bool) {
-		group, isGroup := it.(adapter.OutboundGroup)
-		return group, isGroup
-	})
-	if len(groups) == 0 {
+	if !common.Any(chain, func(it adapter.Outbound) bool {
+		_, isGroup := it.(adapter.OutboundGroup)
+		return isGroup
+	}) {
 		return nil
 	}
-	return &flowInterrupter{groups: groups}
+	return &flowInterrupter{chain: chain}
 }
 
 type flowCloser struct {
@@ -82,10 +81,7 @@ func (t *flowInterrupter) AttachFlow(handle tun.FlowHandle) {
 	if t.closed {
 		return
 	}
-	closer := flowCloser{handle}
-	for _, group := range t.groups {
-		t.removers = append(t.removers, group.AttachConnection(closer))
-	}
+	t.removers = append(t.removers, attachConnection(t.chain, flowCloser{handle})...)
 }
 
 func (t *flowInterrupter) CountForward(n int) {
