@@ -10716,6 +10716,15 @@
         },
         "timestamp": {
           "type": "boolean"
+        },
+        "mute_noise": {
+          "type": "boolean"
+        },
+        "mute_patterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
