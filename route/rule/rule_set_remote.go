@@ -43,12 +43,12 @@ type RemoteRuleSet struct {
 	options        option.RuleSet
 	updateInterval time.Duration
 	httpClient     *http.Client
+	updateAccess   sync.Mutex
 	content        atomic.Pointer[ruleSetContent]
-	lastUpdated    time.Time
+	access         sync.Mutex
 	lastEtag       string
 	cacheFile      adapter.CacheFile
 	pauseManager   pause.Manager
-	access         sync.Mutex
 	callbacks      list.List[adapter.RuleSetUpdateCallback]
 	refs           atomic.Int32
 }
@@ -98,6 +98,35 @@ func (s *RemoteRuleSet) Name() string {
 	return s.tag
 }
 
+func (s *RemoteRuleSet) ProviderInfo() adapter.RuleSetProviderInfo {
+	content := s.content.Load()
+	var (
+		ruleCount uint64
+		updatedAt time.Time
+	)
+	if content != nil {
+		ruleCount = content.ruleCount
+		updatedAt = content.lastUpdated
+	}
+	return adapter.RuleSetProviderInfo{
+		Type:      C.RuleSetTypeRemote,
+		Format:    s.options.Format,
+		RuleCount: ruleCount,
+		UpdatedAt: updatedAt,
+	}
+}
+
+func (s *RemoteRuleSet) Update(ctx context.Context) error {
+	s.updateAccess.Lock()
+	defer s.updateAccess.Unlock()
+	err := s.fetch(ctx, false)
+	if err != nil {
+		return err
+	}
+	s.Cleanup()
+	return nil
+}
+
 func (s *RemoteRuleSet) String() string {
 	return s.content.Load().String()
 }
@@ -116,22 +145,24 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 			if len(savedSet.URLHash) > 0 && !bytes.Equal(savedSet.URLHash, s.urlHash[:]) {
 				s.logger.Info("cached rule-set was downloaded from another URL, will refetch")
 			} else {
-				err = s.loadBytes(savedSet.Content)
+				err = s.loadBytesAt(savedSet.Content, savedSet.LastUpdated)
 				if err != nil {
 					s.logger.Warn(E.Cause(err, "restore cached rule-set, will refetch"))
 				} else {
-					s.lastUpdated = savedSet.LastUpdated
+					s.access.Lock()
 					s.lastEtag = savedSet.LastEtag
+					s.access.Unlock()
 				}
 			}
 		}
 	}
 	var loadedFromInitialPath bool
-	if s.lastUpdated.IsZero() && s.initialPath != "" {
+	if s.ProviderInfo().UpdatedAt.IsZero() && s.initialPath != "" {
 		var content []byte
 		content, err = filemanager.ReadFile(s.ctx, s.initialPath)
 		if err == nil {
-			err = s.loadBytes(content)
+			// Keep the update time unset, so that the updater fetches the remote rule-set immediately.
+			err = s.loadBytesAt(content, time.Time{})
 		}
 		if err != nil {
 			s.logger.Warn(E.Cause(err, "load initial rule-set from ", s.initialPath))
@@ -139,7 +170,7 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 			loadedFromInitialPath = true
 		}
 	}
-	if s.lastUpdated.IsZero() && !loadedFromInitialPath {
+	if s.ProviderInfo().UpdatedAt.IsZero() && !loadedFromInitialPath {
 		err = s.fetch(ctx, true)
 		if err != nil {
 			return E.Cause(err, "initial rule-set: ", s.tag)
@@ -168,7 +199,15 @@ func (s *RemoteRuleSet) DecRef() {
 
 func (s *RemoteRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
-		s.content.Store(&ruleSetContent{})
+		current := s.content.Load()
+		if current != nil && (current.ruleCount > 0 || !current.lastUpdated.IsZero()) {
+			s.content.Store(&ruleSetContent{
+				ruleCount:   current.ruleCount,
+				lastUpdated: current.lastUpdated,
+			})
+		} else {
+			s.content.Store(&ruleSetContent{})
+		}
 	}
 }
 
@@ -185,6 +224,10 @@ func (s *RemoteRuleSet) UnregisterCallback(element *list.Element[adapter.RuleSet
 }
 
 func (s *RemoteRuleSet) loadBytes(content []byte) error {
+	return s.loadBytesAt(content, time.Now())
+}
+
+func (s *RemoteRuleSet) loadBytesAt(content []byte, updatedAt time.Time) error {
 	var (
 		ruleSet option.PlainRuleSetCompat
 		err     error
@@ -223,7 +266,12 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 	if err != nil {
 		return err
 	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
+	s.content.Store(&ruleSetContent{
+		rules:       rules,
+		metadata:    metadata,
+		ruleCount:   uint64(len(plainRuleSet.Rules)),
+		lastUpdated: updatedAt,
+	})
 	s.access.Lock()
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
@@ -234,11 +282,9 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 }
 
 func (s *RemoteRuleSet) updateOnce() {
-	err := s.fetch(s.ctx, false)
+	err := s.Update(s.ctx)
 	if err != nil {
 		s.logger.Error("fetch rule-set ", s.tag, ": ", err)
-	} else {
-		s.Cleanup()
 	}
 }
 
@@ -248,8 +294,11 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	if err != nil {
 		return err
 	}
-	if s.lastEtag != "" {
-		request.Header.Set("If-None-Match", s.lastEtag)
+	s.access.Lock()
+	lastEtag := s.lastEtag
+	s.access.Unlock()
+	if lastEtag != "" {
+		request.Header.Set("If-None-Match", lastEtag)
 	}
 	if !isStart {
 		defer s.httpClient.CloseIdleConnections()
@@ -262,11 +311,20 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	switch response.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotModified:
-		s.lastUpdated = time.Now()
+		lastUpdated := time.Now()
+		current := s.content.Load()
+		if current != nil {
+			s.content.Store(&ruleSetContent{
+				rules:       current.rules,
+				metadata:    current.metadata,
+				ruleCount:   current.ruleCount,
+				lastUpdated: lastUpdated,
+			})
+		}
 		if s.cacheFile != nil {
 			savedRuleSet := s.cacheFile.LoadRuleSet(s.tag)
 			if savedRuleSet != nil {
-				savedRuleSet.LastUpdated = s.lastUpdated
+				savedRuleSet.LastUpdated = lastUpdated
 				savedRuleSet.URLHash = s.urlHash[:]
 				err = s.cacheFile.SaveRuleSet(s.tag, savedRuleSet)
 				if err != nil {
@@ -284,20 +342,23 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	if err != nil {
 		return err
 	}
-	err = s.loadBytes(content)
+	eTagHeader := response.Header.Get("Etag")
+	lastUpdated := time.Now()
+	err = s.loadBytesAt(content, lastUpdated)
 	if err != nil {
 		return err
 	}
-	eTagHeader := response.Header.Get("Etag")
+	s.access.Lock()
 	if eTagHeader != "" {
 		s.lastEtag = eTagHeader
 	}
-	s.lastUpdated = time.Now()
+	lastEtag = s.lastEtag
+	s.access.Unlock()
 	if s.cacheFile != nil {
 		err = s.cacheFile.SaveRuleSet(s.tag, &adapter.SavedBinary{
-			LastUpdated: s.lastUpdated,
+			LastUpdated: lastUpdated,
 			Content:     content,
-			LastEtag:    s.lastEtag,
+			LastEtag:    lastEtag,
 			URLHash:     s.urlHash[:],
 		})
 		if err != nil {

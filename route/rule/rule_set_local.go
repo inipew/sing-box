@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/srs"
@@ -24,24 +25,28 @@ import (
 var _ adapter.RuleSet = (*LocalRuleSet)(nil)
 
 type LocalRuleSet struct {
-	ctx        context.Context
-	logger     logger.Logger
-	tag        string
-	content    atomic.Pointer[ruleSetContent]
-	fileFormat string
-	path       string
-	access     sync.Mutex
-	callbacks  list.List[adapter.RuleSetUpdateCallback]
-	refs       atomic.Int32
+	ctx          context.Context
+	logger       logger.Logger
+	tag          string
+	path         string
+	content      atomic.Pointer[ruleSetContent]
+	fileFormat   string
+	updateAccess sync.Mutex
+	access       sync.Mutex
+	callbacks    list.List[adapter.RuleSetUpdateCallback]
+	refs         atomic.Int32
+	ruleSetType  string
 }
 
 func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, options option.RuleSet) (*LocalRuleSet, error) {
 	ruleSet := &LocalRuleSet{
-		ctx:        ctx,
-		logger:     logger,
-		tag:        tag,
-		fileFormat: options.Format,
+		ctx:         ctx,
+		logger:      logger,
+		tag:         tag,
+		fileFormat:  options.Format,
+		ruleSetType: options.Type,
 	}
+	ruleSet.content.Store(&ruleSetContent{})
 	if options.Type == C.RuleSetTypeInline {
 		if len(options.InlineOptions.Rules) == 0 {
 			return nil, E.New("empty inline rule-set")
@@ -66,6 +71,40 @@ func (s *LocalRuleSet) Name() string {
 	return s.tag
 }
 
+func (s *LocalRuleSet) ProviderInfo() adapter.RuleSetProviderInfo {
+	content := s.content.Load()
+	var (
+		ruleCount uint64
+		updatedAt time.Time
+	)
+	if content != nil {
+		ruleCount = content.ruleCount
+		updatedAt = content.lastUpdated
+	}
+	return adapter.RuleSetProviderInfo{
+		Type:      s.ruleSetType,
+		Format:    s.fileFormat,
+		RuleCount: ruleCount,
+		UpdatedAt: updatedAt,
+	}
+}
+
+func (s *LocalRuleSet) Update(ctx context.Context) error {
+	if s.ruleSetType == C.RuleSetTypeInline || s.path == "" {
+		return nil
+	}
+
+	s.updateAccess.Lock()
+	defer s.updateAccess.Unlock()
+
+	if err := s.reloadFileContext(ctx, s.path); err != nil {
+		return err
+	}
+
+	s.Cleanup()
+	return nil
+}
+
 func (s *LocalRuleSet) String() string {
 	return s.content.Load().String()
 }
@@ -75,7 +114,9 @@ func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.H
 }
 
 func (s *LocalRuleSet) updateOnce() {
+	s.updateAccess.Lock()
 	err := s.reloadFile()
+	s.updateAccess.Unlock()
 	if err != nil {
 		s.logger.Error(E.Cause(err, "reload rule-set ", s.tag))
 	} else {
@@ -84,10 +125,26 @@ func (s *LocalRuleSet) updateOnce() {
 }
 
 func (s *LocalRuleSet) reloadFile() error {
+	return s.reloadFileContext(s.ctx, s.path)
+}
+
+// reloadFileContext uses ctx for cancellation only: a caller context, such as that of
+// an HTTP request, does not carry the services required to build rules.
+func (s *LocalRuleSet) reloadFileContext(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fileInfo, err := filemanager.Stat(s.ctx, path)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var ruleSet option.PlainRuleSetCompat
 	switch s.fileFormat {
 	case C.RuleSetFormatSource, "":
-		content, err := filemanager.ReadFile(s.ctx, s.path)
+		content, err := filemanager.ReadFile(s.ctx, path)
 		if err != nil {
 			return err
 		}
@@ -96,7 +153,7 @@ func (s *LocalRuleSet) reloadFile() error {
 			return err
 		}
 	case C.RuleSetFormatBinary:
-		setFile, err := filemanager.Open(s.ctx, s.path)
+		setFile, err := filemanager.Open(s.ctx, path)
 		if err != nil {
 			return err
 		}
@@ -108,7 +165,7 @@ func (s *LocalRuleSet) reloadFile() error {
 	default:
 		return E.New("unknown rule-set format: ", s.fileFormat)
 	}
-	ruleSet, err := mmapRuleSet(s.ctx, s.logger, s.tag, ruleSet)
+	ruleSet, err = mmapRuleSet(s.ctx, s.logger, s.tag, ruleSet)
 	if err != nil {
 		return err
 	}
@@ -116,10 +173,17 @@ func (s *LocalRuleSet) reloadFile() error {
 	if err != nil {
 		return err
 	}
-	return s.reloadRules(plainRuleSet.Rules)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.reloadRulesAt(plainRuleSet.Rules, fileInfo.ModTime())
 }
 
 func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
+	return s.reloadRulesAt(headlessRules, time.Time{})
+}
+
+func (s *LocalRuleSet) reloadRulesAt(headlessRules []option.HeadlessRule, updatedAt time.Time) error {
 	rules := make([]adapter.HeadlessRule, len(headlessRules))
 	var err error
 	for i, ruleOptions := range headlessRules {
@@ -133,7 +197,12 @@ func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
 	if err != nil {
 		return err
 	}
-	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
+	s.content.Store(&ruleSetContent{
+		rules:       rules,
+		metadata:    metadata,
+		ruleCount:   uint64(len(headlessRules)),
+		lastUpdated: updatedAt,
+	})
 	s.access.Lock()
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
@@ -163,7 +232,15 @@ func (s *LocalRuleSet) DecRef() {
 
 func (s *LocalRuleSet) Cleanup() {
 	if s.refs.Load() == 0 {
-		s.content.Store(&ruleSetContent{})
+		current := s.content.Load()
+		if current != nil && (current.ruleCount > 0 || !current.lastUpdated.IsZero()) {
+			s.content.Store(&ruleSetContent{
+				ruleCount:   current.ruleCount,
+				lastUpdated: current.lastUpdated,
+			})
+		} else {
+			s.content.Store(&ruleSetContent{})
+		}
 	}
 }
 
