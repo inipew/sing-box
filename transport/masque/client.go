@@ -89,6 +89,11 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, E.Cause(err, "build advertised routes")
 	}
+	for _, prefix := range options.Address {
+		if !prefix.IsValid() {
+			return nil, E.New("invalid address prefix: ", prefix)
+		}
+	}
 	ctx, cancel := context.WithCancel(options.Context)
 	return &Client{
 		ctx:                  ctx,
