@@ -63,10 +63,11 @@ func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Con
 			return nil, nil, err
 		}
 	}
-	if !extendedConnectAvailable && c.http2 != nil && c.disableVersionFallback {
+	plainConnect := c.http2PlainConnect
+	if !extendedConnectAvailable && !plainConnect && c.http2 != nil && c.disableVersionFallback {
 		return nil, nil, errExtendedConnectUnavailable
 	}
-	if extendedConnectAvailable && c.http2 != nil && !c.http2Unsupported.Load() && !c.http2ExtendedConnectUnsupported.Load() {
+	if (extendedConnectAvailable || plainConnect) && c.http2 != nil && !c.http2Unsupported.Load() && !c.http2ExtendedConnectUnsupported.Load() {
 		session, conn, err := c.http2.Acquire(ctx)
 		if err != nil {
 			return nil, nil, err
@@ -154,14 +155,19 @@ func (c *Client) openTunnelHTTP2(ctx context.Context, session *http2client.Sessi
 	requestURL := *request.url
 	requestURL.Scheme = "https"
 	requestURL.Host = c.authority()
+	if c.http2PlainConnect && requestURL.Port() == "" {
+		requestURL.Host = net.JoinHostPort(requestURL.Hostname(), "443")
+	}
 	httpRequest := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &requestURL,
-		Host:   c.authority(),
+		Host:   requestURL.Host,
 		Header: buildRequestHeader(c.headers, c.authorization, request.originAuthorization),
 	}
-	httpRequest.Header.Set(":protocol", request.protocol)
-	httpRequest.Header.Set("Capsule-Protocol", "?1")
+	if !c.http2PlainConnect {
+		httpRequest.Header.Set(":protocol", request.protocol)
+		httpRequest.Header.Set("Capsule-Protocol", "?1")
+	}
 	streamConn, err := roundTripHTTP2(ctx, session, httpRequest)
 	if err != nil {
 		return nil, err
