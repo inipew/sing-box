@@ -25,16 +25,17 @@ import (
 var _ adapter.RuleSet = (*LocalRuleSet)(nil)
 
 type LocalRuleSet struct {
-	ctx         context.Context
-	logger      logger.Logger
-	tag         string
-	content     atomic.Pointer[ruleSetContent]
-	fileFormat  string
-	path        string
-	access      sync.Mutex
-	callbacks   list.List[adapter.RuleSetUpdateCallback]
-	refs        atomic.Int32
-	ruleSetType string
+	ctx          context.Context
+	logger       logger.Logger
+	tag          string
+	path         string
+	content      atomic.Pointer[ruleSetContent]
+	fileFormat   string
+	updateAccess sync.Mutex
+	access       sync.Mutex
+	callbacks    list.List[adapter.RuleSetUpdateCallback]
+	refs         atomic.Int32
+	ruleSetType  string
 }
 
 func NewLocalRuleSet(ctx context.Context, logger logger.Logger, tag string, options option.RuleSet) (*LocalRuleSet, error) {
@@ -88,7 +89,19 @@ func (s *LocalRuleSet) ProviderInfo() adapter.RuleSetProviderInfo {
 	}
 }
 
-func (s *LocalRuleSet) Update(context.Context) error {
+func (s *LocalRuleSet) Update(ctx context.Context) error {
+	if s.ruleSetType == C.RuleSetTypeInline || s.path == "" {
+		return nil
+	}
+
+	s.updateAccess.Lock()
+	defer s.updateAccess.Unlock()
+
+	if err := s.reloadFileContext(ctx, s.path); err != nil {
+		return err
+	}
+
+	s.Cleanup()
 	return nil
 }
 
@@ -101,7 +114,9 @@ func (s *LocalRuleSet) StartContext(ctx context.Context, startContext *adapter.H
 }
 
 func (s *LocalRuleSet) updateOnce() {
+	s.updateAccess.Lock()
 	err := s.reloadFile()
+	s.updateAccess.Unlock()
 	if err != nil {
 		s.logger.Error(E.Cause(err, "reload rule-set ", s.tag))
 	} else {
@@ -110,14 +125,24 @@ func (s *LocalRuleSet) updateOnce() {
 }
 
 func (s *LocalRuleSet) reloadFile() error {
-	fileInfo, err := filemanager.Stat(s.ctx, s.path)
+	return s.reloadFileContext(s.ctx, s.path)
+}
+
+func (s *LocalRuleSet) reloadFileContext(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fileInfo, err := filemanager.Stat(ctx, path)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	var ruleSet option.PlainRuleSetCompat
 	switch s.fileFormat {
 	case C.RuleSetFormatSource, "":
-		content, err := filemanager.ReadFile(s.ctx, s.path)
+		content, err := filemanager.ReadFile(ctx, path)
 		if err != nil {
 			return err
 		}
@@ -126,7 +151,7 @@ func (s *LocalRuleSet) reloadFile() error {
 			return err
 		}
 	case C.RuleSetFormatBinary:
-		setFile, err := filemanager.Open(s.ctx, s.path)
+		setFile, err := filemanager.Open(ctx, path)
 		if err != nil {
 			return err
 		}
@@ -138,7 +163,7 @@ func (s *LocalRuleSet) reloadFile() error {
 	default:
 		return E.New("unknown rule-set format: ", s.fileFormat)
 	}
-	ruleSet, err = mmapRuleSet(s.ctx, s.logger, s.tag, ruleSet)
+	ruleSet, err = mmapRuleSet(ctx, s.logger, s.tag, ruleSet)
 	if err != nil {
 		return err
 	}
@@ -146,24 +171,28 @@ func (s *LocalRuleSet) reloadFile() error {
 	if err != nil {
 		return err
 	}
-	return s.reloadRulesAt(plainRuleSet.Rules, fileInfo.ModTime())
+	return s.reloadRulesAtContext(ctx, plainRuleSet.Rules, fileInfo.ModTime())
 }
 
 func (s *LocalRuleSet) reloadRules(headlessRules []option.HeadlessRule) error {
-	return s.reloadRulesAt(headlessRules, time.Time{})
+	return s.reloadRulesAtContext(s.ctx, headlessRules, time.Time{})
 }
 
 func (s *LocalRuleSet) reloadRulesAt(headlessRules []option.HeadlessRule, updatedAt time.Time) error {
+	return s.reloadRulesAtContext(s.ctx, headlessRules, updatedAt)
+}
+
+func (s *LocalRuleSet) reloadRulesAtContext(ctx context.Context, headlessRules []option.HeadlessRule, updatedAt time.Time) error {
 	rules := make([]adapter.HeadlessRule, len(headlessRules))
 	var err error
 	for i, ruleOptions := range headlessRules {
-		rules[i], err = NewHeadlessRule(s.ctx, ruleOptions)
+		rules[i], err = NewHeadlessRule(ctx, ruleOptions)
 		if err != nil {
 			return E.Cause(err, "parse rule_set.rules.[", i, "]")
 		}
 	}
 	metadata := buildRuleSetMetadata(headlessRules)
-	err = validateRuleSetMetadataUpdate(s.ctx, s.tag, metadata)
+	err = validateRuleSetMetadataUpdate(ctx, s.tag, metadata)
 	if err != nil {
 		return err
 	}
