@@ -27,6 +27,7 @@ const (
 	executionParallel executionMode = "parallel"
 
 	defaultMaxConcurrent = 64
+	maxHealthWindowSize  = 1000
 )
 
 type compiledPolicy struct {
@@ -146,6 +147,9 @@ func compilePolicy(memberCount int, options option.GroupDNSServerOptions) (compi
 	}
 	if health.WindowSize < 0 || health.FailureThreshold < 0 || time.Duration(health.Cooldown) < 0 || time.Duration(health.MaxCooldown) < 0 {
 		return compiledPolicy{}, fmt.Errorf("DNS group health values must not be negative")
+	}
+	if health.WindowSize > maxHealthWindowSize {
+		return compiledPolicy{}, fmt.Errorf("DNS group health window_size %d exceeds maximum limit of %d", health.WindowSize, maxHealthWindowSize)
 	}
 	if health.FailureThreshold > 0 {
 		policy.failureThreshold = health.FailureThreshold

@@ -3,11 +3,13 @@ package clashapi
 import (
 	"archive/zip"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -24,35 +26,37 @@ const (
 	maxExternalUIExtractSize  = 128 * 1024 * 1024
 )
 
+var externalUIBackupSeq atomic.Uint64
+
 func (s *Server) checkAndDownloadExternalUI(ctx context.Context, update bool) error {
 	s.externalUIAccess.Lock()
 	defer s.externalUIAccess.Unlock()
 	if s.externalUI == "" {
 		return nil
 	}
-	entries, err := filemanager.ReadDir(ctx, s.externalUI)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return E.Cause(err, "read external UI directory")
+	if err := s.recoverExternalUI(ctx); err != nil {
+		if s.logger != nil {
+			s.logger.Error("recover external UI error: ", err)
 		}
-		if err = filemanager.MkdirAll(ctx, s.externalUI, 0o755); err != nil {
-			return E.Cause(err, "create external UI directory")
-		}
+		return err
 	}
-	if len(entries) != 0 && s.lastUpdated.IsZero() {
-		info, err := os.Stat(s.externalUI)
+	valid := s.isValidExternalUIDir(ctx, s.externalUI)
+	if valid && s.lastUpdated.IsZero() {
+		info, err := filemanager.Stat(ctx, s.externalUI)
 		if err != nil {
 			return E.Cause(err, "stat external UI directory")
 		}
 		s.lastUpdated = info.ModTime()
 	}
-	if len(entries) == 0 || update {
-		if len(entries) == 0 && s.lastEtag != "" {
+	if !valid || update {
+		if !valid && s.lastEtag != "" {
 			s.lastEtag = ""
 		}
-		err = s.downloadExternalUI(ctx)
+		err := s.downloadExternalUI(ctx)
 		if err != nil {
-			s.logger.Error("download external UI error: ", err)
+			if s.logger != nil {
+				s.logger.Error("download external UI error: ", err)
+			}
 			return err
 		}
 	}
@@ -89,7 +93,7 @@ func (s *Server) downloadExternalUI(ctx context.Context) error {
 	case http.StatusOK:
 	case http.StatusNotModified:
 		s.lastUpdated = time.Now()
-		if err = os.Chtimes(s.externalUI, s.lastUpdated, s.lastUpdated); err != nil {
+		if err = os.Chtimes(filemanager.BasePath(s.ctx, s.externalUI), s.lastUpdated, s.lastUpdated); err != nil {
 			s.logger.Warn("update external UI timestamp: ", err)
 		}
 		if s.cacheFile != nil {
@@ -131,48 +135,153 @@ func (s *Server) downloadExternalUI(ctx context.Context) error {
 
 func (s *Server) installExternalUI(body io.Reader) error {
 	parentDirectory := filepath.Dir(s.externalUI)
-	if err := os.MkdirAll(parentDirectory, 0o755); err != nil {
+	if err := filemanager.MkdirAll(s.ctx, parentDirectory, 0o755); err != nil {
 		return E.Cause(err, "create external UI parent directory")
 	}
-	stagingDirectory, err := os.MkdirTemp(parentDirectory, ".external-ui-update-")
+	s.cleanupExternalUIDirs(s.ctx, parentDirectory, false)
+	resolvedParent := filemanager.BasePath(s.ctx, parentDirectory)
+	stagingDirectory, err := os.MkdirTemp(resolvedParent, ".external-ui-update-")
 	if err != nil {
 		return E.Cause(err, "create external UI staging directory")
 	}
-	defer os.RemoveAll(stagingDirectory)
+	defer filemanager.RemoveAll(s.ctx, stagingDirectory)
 	if err = s.downloadZIP(body, stagingDirectory); err != nil {
 		return err
 	}
+	if !s.isValidExternalUIDir(s.ctx, stagingDirectory) {
+		return E.New("external UI archive is missing readable index.html")
+	}
 
-	backupDirectory, err := os.MkdirTemp(parentDirectory, ".external-ui-backup-")
+	// Best-effort ordering across restarts using wall-clock nanoseconds + process-monotonic sequence.
+	backupPrefix := fmt.Sprintf(".external-ui-backup-%020d-%06d-", time.Now().UnixNano(), externalUIBackupSeq.Add(1))
+	backupDirectory, err := os.MkdirTemp(resolvedParent, backupPrefix)
 	if err != nil {
 		return E.Cause(err, "reserve external UI backup path")
 	}
-	if err = os.Remove(backupDirectory); err != nil {
+	if err = filemanager.Remove(s.ctx, backupDirectory); err != nil {
 		return E.Cause(err, "prepare external UI backup path")
 	}
 	hasPrevious := false
-	if _, statErr := os.Stat(s.externalUI); statErr == nil {
-		if err = os.Rename(s.externalUI, backupDirectory); err != nil {
+	if s.isValidExternalUIDir(s.ctx, s.externalUI) {
+		if err = filemanager.Rename(s.ctx, s.externalUI, backupDirectory); err != nil {
 			return E.Cause(err, "backup external UI directory")
 		}
 		hasPrevious = true
+	} else if _, statErr := filemanager.Stat(s.ctx, s.externalUI); statErr == nil {
+		if err = filemanager.RemoveAll(s.ctx, s.externalUI); err != nil {
+			return E.Cause(err, "remove invalid external UI directory")
+		}
 	} else if !os.IsNotExist(statErr) {
 		return E.Cause(statErr, "stat external UI directory")
 	}
-	if err = os.Rename(stagingDirectory, s.externalUI); err != nil {
+	if err = filemanager.Rename(s.ctx, stagingDirectory, s.externalUI); err != nil {
 		if hasPrevious {
-			if rollbackErr := os.Rename(backupDirectory, s.externalUI); rollbackErr != nil {
+			if rollbackErr := filemanager.Rename(s.ctx, backupDirectory, s.externalUI); rollbackErr != nil {
 				return E.Errors(E.Cause(err, "install external UI directory"), E.Cause(rollbackErr, "restore previous external UI directory"))
 			}
 		}
 		return E.Cause(err, "install external UI directory")
 	}
 	if hasPrevious {
-		if err = os.RemoveAll(backupDirectory); err != nil {
+		if err = filemanager.RemoveAll(s.ctx, backupDirectory); err != nil {
 			s.logger.Warn("remove previous external UI directory: ", err)
 		}
 	}
+	s.cleanupExternalUIDirs(s.ctx, parentDirectory, true)
 	return nil
+}
+
+func (s *Server) isValidExternalUIDir(ctx context.Context, dir string) bool {
+	indexPath := filepath.Join(dir, "index.html")
+	info, err := filemanager.Stat(ctx, indexPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	indexFile, err := filemanager.Open(ctx, indexPath)
+	if err != nil {
+		return false
+	}
+	_ = indexFile.Close()
+	return true
+}
+
+func (s *Server) recoverExternalUI(ctx context.Context) error {
+	parentDirectory := filepath.Dir(s.externalUI)
+	if s.isValidExternalUIDir(ctx, s.externalUI) {
+		s.cleanupExternalUIDirs(ctx, parentDirectory, true)
+		return nil
+	}
+
+	_, statErr := filemanager.Stat(ctx, s.externalUI)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return E.Cause(statErr, "stat external UI directory")
+	}
+
+	parentEntries, readParentErr := filemanager.ReadDir(ctx, parentDirectory)
+	if readParentErr != nil {
+		if os.IsNotExist(readParentErr) {
+			return nil
+		}
+		return E.Cause(readParentErr, "read external UI parent directory")
+	}
+
+	var (
+		latestBackupName string
+		latestBackupPath string
+	)
+	for _, entry := range parentEntries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), ".external-ui-backup-") {
+			continue
+		}
+		candidatePath := filepath.Join(parentDirectory, entry.Name())
+		if !s.isValidExternalUIDir(ctx, candidatePath) {
+			continue
+		}
+		if latestBackupPath == "" || entry.Name() > latestBackupName {
+			latestBackupName = entry.Name()
+			latestBackupPath = candidatePath
+		}
+	}
+
+	if latestBackupPath == "" {
+		s.cleanupExternalUIDirs(ctx, parentDirectory, false)
+		return nil
+	}
+
+	if statErr == nil {
+		if removeErr := filemanager.RemoveAll(ctx, s.externalUI); removeErr != nil {
+			return E.Cause(removeErr, "remove invalid external UI directory before recovery")
+		}
+	}
+	if renameErr := filemanager.Rename(ctx, latestBackupPath, s.externalUI); renameErr != nil {
+		return E.Cause(renameErr, "recover external UI from backup")
+	}
+	if s.logger != nil {
+		s.logger.Info("recovered external UI from backup")
+	}
+	s.cleanupExternalUIDirs(ctx, parentDirectory, true)
+	return nil
+}
+
+func (s *Server) cleanupExternalUIDirs(ctx context.Context, parentDirectory string, includeBackups bool) {
+	entries, err := filemanager.ReadDir(ctx, parentDirectory)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		isUpdate := strings.HasPrefix(name, ".external-ui-update-")
+		isBackup := includeBackups && strings.HasPrefix(name, ".external-ui-backup-")
+		if isUpdate || isBackup {
+			stalePath := filepath.Join(parentDirectory, name)
+			if removeErr := filemanager.RemoveAll(ctx, stalePath); removeErr != nil && s.logger != nil {
+				s.logger.Warn("remove stale external UI directory: ", removeErr)
+			}
+		}
+	}
 }
 
 func (s *Server) resolveExternalUITransport() (adapter.HTTPTransport, error) {

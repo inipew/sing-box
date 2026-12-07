@@ -98,7 +98,7 @@ type admissionTransport struct {
 	slots      chan struct{}
 }
 
-func (t *admissionTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+func (t *admissionTransport) acquire(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -107,14 +107,28 @@ func (t *admissionTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*
 	}
 	select {
 	case t.slots <- struct{}{}:
-		defer func() {
+		if err := ctx.Err(); err != nil {
 			<-t.slots
-		}()
+			return nil, err
+		}
+		if err := t.runtimeCtx.Err(); err != nil {
+			<-t.slots
+			return nil, err
+		}
+		return func() { <-t.slots }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-t.runtimeCtx.Done():
 		return nil, t.runtimeCtx.Err()
 	}
+}
+
+func (t *admissionTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+	release, err := t.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -122,22 +136,11 @@ func (t *admissionTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*
 }
 
 func (t *admissionTransport) ExchangeWithResponseCheck(ctx context.Context, message *mDNS.Msg, checker adapter.DNSResponseChecker) (*mDNS.Msg, error) {
-	if err := ctx.Err(); err != nil {
+	release, err := t.acquire(ctx)
+	if err != nil {
 		return nil, err
 	}
-	if err := t.runtimeCtx.Err(); err != nil {
-		return nil, err
-	}
-	select {
-	case t.slots <- struct{}{}:
-		defer func() {
-			<-t.slots
-		}()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-t.runtimeCtx.Done():
-		return nil, t.runtimeCtx.Err()
-	}
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -350,19 +353,22 @@ func (t *GroupTransport) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		workers:    workerWaiter,
 		slots:      slots,
 	}
+	admittedMembers := make([]adapter.DNSTransport, 0, len(members))
 	for _, member := range members {
 		if _, exists := runtime.byTag[member.Tag()]; exists {
 			cancelRuntime()
 			return closeOwnedTransports(E.New("dns group[", t.tag, "]: duplicate member tag: ", member.Tag()), clonedMembers)
 		}
-		runtime.byTag[member.Tag()] = &admissionTransport{
+		admitted := &admissionTransport{
 			DNSTransport: member,
 			runtimeCtx:   runtimeCtx,
 			slots:        slots,
 		}
+		runtime.byTag[member.Tag()] = admitted
+		admittedMembers = append(admittedMembers, admitted)
 	}
 	if t.hcOptions != nil && t.hcOptions.Enabled {
-		runtime.health = NewHealthChecker(runtimeCtx, members, t.hcOptions, t.rtt, t.logger)
+		runtime.health = NewHealthChecker(runtimeCtx, admittedMembers, t.hcOptions, t.rtt, t.logger)
 	}
 	t.runtime.Store(runtime)
 	scope.Add(t.Close)
