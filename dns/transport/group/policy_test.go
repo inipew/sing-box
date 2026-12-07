@@ -186,3 +186,27 @@ func TestHalfOpenMemberIsDispatchedEvenWhenFastPrimaryWouldWin(t *testing.T) {
 	require.Equal(t, 1, recovering.calls)
 	require.Equal(t, "closed", estimator.Snapshot("recovering").State)
 }
+
+func TestCompilePolicyRejectsExcessiveWindowSize(t *testing.T) {
+	_, err := compilePolicy(2, option.GroupDNSServerOptions{
+		Policy: "reliable",
+		Advanced: &option.DNSGroupAdvancedOptions{
+			Health: option.DNSGroupHealthOptions{
+				WindowSize: maxHealthWindowSize + 1,
+			},
+		},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "window_size")
+
+	compiled, err := compilePolicy(2, option.GroupDNSServerOptions{
+		Policy: "reliable",
+		Advanced: &option.DNSGroupAdvancedOptions{
+			Health: option.DNSGroupHealthOptions{
+				WindowSize: maxHealthWindowSize,
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, maxHealthWindowSize, compiled.windowSize)
+}

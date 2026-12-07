@@ -290,9 +290,17 @@ func (d *FallbackDispatcher) Dispatch(ctx context.Context, message *mDNS.Msg, se
 	attemptErrors := make(map[string]error, len(selected))
 	retryableResponses := make(map[string]*mDNS.Msg)
 
+	// If primary is missing from byTag, promote fallbacks immediately.
+	if launched == 0 {
+		launchFallbacks()
+		if launched == 0 {
+			return nil, E.New("dns group[", d.Tag, "]: no valid member transports available for dispatch")
+		}
+	}
+
 	for {
 		// Only exit when all launched goroutines have reported.
-		if received >= launched && launched > 0 {
+		if received >= launched && (launched > 0 || nextCandidate >= len(selected)) {
 			break
 		}
 		select {

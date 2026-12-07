@@ -154,14 +154,36 @@ func (h *HealthChecker) probe(transport adapter.DNSTransport) {
 		}},
 	}
 
+	tag := transport.Tag()
+	targetTransport := transport
+	if admitted, ok := transport.(*admissionTransport); ok {
+		admitCtx, admitCancel := context.WithTimeout(h.ctx, h.timeout)
+		release, err := admitted.acquire(admitCtx)
+		admitCancel()
+		if err != nil {
+			if h.ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				h.logger.DebugContext(h.ctx, "dns group health[", tag, "] probe skipped: admission queue overloaded")
+				return
+			}
+			return
+		}
+		defer release()
+		targetTransport = admitted.DNSTransport
+	}
+
 	probeCtx, cancel := context.WithTimeout(h.ctx, h.timeout)
 	defer cancel()
 
-	tag := transport.Tag()
 	start := time.Now()
-	response, err := transport.Exchange(probeCtx, msg)
+	response, err := targetTransport.Exchange(probeCtx, msg)
 	elapsed := time.Since(start)
 
+	if h.ctx.Err() != nil {
+		return
+	}
 	if err == nil && !acceptableResponse(msg, response, nil, map[int]bool{mDNS.RcodeServerFailure: true, mDNS.RcodeRefused: true}) {
 		err = errors.New("unacceptable DNS probe response")
 	}
