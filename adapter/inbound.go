@@ -85,7 +85,6 @@ type InboundContext struct {
 	TLSRecordFragment         bool
 	TLSSpoof                  string
 	TLSSpoofMethod            tlsspoof.Method
-	RateLimit                 *option.RateLimitActionOptions
 
 	NetworkStrategy *C.NetworkStrategy
 	FallbackDelay   time.Duration

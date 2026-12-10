@@ -12,7 +12,6 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/interrupt"
-	"github.com/sagernet/sing-box/common/ratelimit"
 	"github.com/sagernet/sing-box/common/sniff"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
@@ -165,11 +164,6 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
-	if metadata.RateLimit != nil && r.rateLimitManager != nil {
-		if limiter := r.resolveLimiter(metadata.RateLimit); limiter != nil {
-			conn = ratelimit.NewLimitedConn(ctx, conn, limiter)
-		}
-	}
 	onClose = registerInterrupt(chain, conn, onClose)
 	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.ConnectionHandler); isHandler {
@@ -333,11 +327,6 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		conn = wrapSniffDestinationOverride(conn, metadata)
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
-	if metadata.RateLimit != nil && r.rateLimitManager != nil {
-		if limiter := r.resolvePacketLimiter(metadata.RateLimit); limiter != nil {
-			conn = ratelimit.NewLimitedPacketConn(ctx, conn, limiter)
-		}
-	}
 	onClose = registerInterrupt(chain, conn, onClose)
 	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
@@ -415,9 +404,6 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 			return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
 		case *R.RuleActionBypass:
 			applyRouteOptionsOverride(&metadata, &action.RuleActionRouteOptions)
-			if metadata.RateLimit != nil {
-				return continueResult
-			}
 			if action.Outbound == "" {
 				if metadata.Destination.IsDomain() || metadata.Destination != packetDestination {
 					return continueResult
@@ -478,9 +464,6 @@ func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R
 	if routeOptions.UDPTimeout > 0 {
 		metadata.UDPTimeout = routeOptions.UDPTimeout
 	}
-	if routeOptions.RateLimit != nil {
-		metadata.RateLimit = routeOptions.RateLimit
-	}
 }
 
 func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundContext, packetDestination M.Socksaddr, matchedRule adapter.Rule, outboundTag string) adapter.PreMatchResult {
@@ -507,9 +490,6 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 	flowAction := flowOutbound.PreMatchFlow(metadata.Network, metadata.Destination.Addr)
 	if flowAction != adapter.PreMatchFlow {
 		return adapter.PreMatchResult{Action: flowAction, Outbound: outbound}
-	}
-	if metadata.RateLimit != nil {
-		return continueResult
 	}
 	result := adapter.PreMatchResult{Action: adapter.PreMatchFlow, Outbound: outbound}
 	if metadata.Network == N.NetworkUDP {
@@ -661,9 +641,6 @@ match:
 		case *R.RuleActionBypass:
 			if action.Outbound != "" {
 				routeOptions = &action.RuleActionRouteOptions
-			} else if action.RateLimit != nil {
-				// PreMatch stays in the router when a bypass rule has a rate limit.
-				metadata.RateLimit = action.RateLimit
 			}
 		}
 		if routeOptions != nil {
