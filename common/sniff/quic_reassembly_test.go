@@ -138,10 +138,23 @@ func TestAssembleQUICCryptoRejectsPayloadLengthMismatch(t *testing.T) {
 	require.ErrorContains(t, err, "payload length")
 }
 
-func TestAssembleQUICCryptoRejectsTooManyFragments(t *testing.T) {
-	fragments := make([]qCryptoFragment, maxQUICCryptoFragments+1)
+func TestAssembleQUICCryptoRejectsTooManyInputFragments(t *testing.T) {
+	fragments := make([]qCryptoFragment, maxQUICCryptoInputFragments+1)
 	_, err := assembleQUICCrypto(fragments)
-	require.ErrorContains(t, err, "too many CRYPTO fragments")
+	require.ErrorContains(t, err, "too many input CRYPTO fragments")
+}
+
+func TestAssembleQUICCryptoRejectsTooManyNormalizedFragments(t *testing.T) {
+	fragments := make([]qCryptoFragment, maxQUICCryptoFragments+1)
+	for i := range fragments {
+		fragments[i] = qCryptoFragment{
+			offset:  uint64(i * 2),
+			length:  1,
+			payload: []byte{'x'},
+		}
+	}
+	_, err := assembleQUICCrypto(fragments)
+	require.ErrorContains(t, err, "too many normalized CRYPTO fragments")
 }
 
 func TestSkipQUICAckFrame(t *testing.T) {
@@ -176,4 +189,34 @@ func TestSkipQUICConnectionCloseValidatesReasonLength(t *testing.T) {
 
 func TestSkipQUICConnectionClose(t *testing.T) {
 	require.NoError(t, skipQUICConnectionClose(bytes.NewReader([]byte{0, 0, 2, 'o', 'k'})))
+}
+
+func TestCollectQUICCryptoRejectsConflictingOverlapAcrossCalls(t *testing.T) {
+	metadata := new(adapter.InboundContext)
+	metadata.SniffContext = []qCryptoFragment{
+		{offset: 0, length: 4, payload: []byte("abcd")},
+	}
+	_, _, err := collectQUICCrypto(metadata, []qCryptoFragment{
+		{offset: 2, length: 2, payload: []byte("XY")},
+	})
+	require.ErrorContains(t, err, "conflicting overlapping")
+	require.Nil(t, metadata.SniffContext)
+}
+
+func TestCollectQUICCryptoDeduplicatesRetransmissionAtFragmentLimit(t *testing.T) {
+	metadata := new(adapter.InboundContext)
+	previous := make([]qCryptoFragment, maxQUICCryptoFragments)
+	for i := range previous {
+		previous[i] = qCryptoFragment{
+			offset:  uint64(i * 2),
+			length:  1,
+			payload: []byte{'x'},
+		}
+	}
+	metadata.SniffContext = previous
+	_, pending, err := collectQUICCrypto(metadata, []qCryptoFragment{
+		{offset: 0, length: 1, payload: []byte{'x'}},
+	})
+	require.NoError(t, err)
+	require.Len(t, pending, maxQUICCryptoFragments)
 }

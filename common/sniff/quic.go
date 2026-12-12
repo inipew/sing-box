@@ -25,10 +25,11 @@ import (
 const (
 	// ClientHello messages are normally small. Keep sniffing bounded even though
 	// QUIC CRYPTO offsets are attacker-controlled 62-bit integers.
-	maxQUICCryptoData         = 65535 // Maximum uint16 TLS record payload length.
-	maxQUICCryptoFragments    = 256
-	maxQUICCryptoInputBytes   = 2 * maxQUICCryptoData
-	maxQUICAckRanges          = 4096
+	maxQUICCryptoData           = 65535 // Maximum uint16 TLS record payload length.
+	maxQUICCryptoFragments      = 256
+	maxQUICCryptoInputFragments = 2 * maxQUICCryptoFragments
+	maxQUICCryptoInputBytes     = 2 * maxQUICCryptoData
+	maxQUICAckRanges            = 4096
 )
 
 func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, packet []byte) error {
@@ -206,7 +207,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 		frameTypePing            = 0x01
 		frameTypeAck             = 0x02
 		frameTypeAck2            = 0x03
-		frameTypeCrypto             = 0x06
+		frameTypeCrypto          = 0x06
 		frameTypeConnectionClose = 0x1c
 	)
 	var frameTypeList []uint8
@@ -327,7 +328,7 @@ func collectQUICCrypto(metadata *adapter.InboundContext, fragments []qCryptoFrag
 		if !ok {
 			return nil, nil, E.New("invalid QUIC sniff context")
 		}
-		if len(previous)+len(fragments) > maxQUICCryptoFragments {
+		if len(previous)+len(fragments) > maxQUICCryptoInputFragments {
 			return nil, nil, E.New("too many accumulated CRYPTO fragments")
 		}
 		fragments = append(fragments, previous...)
@@ -337,8 +338,8 @@ func collectQUICCrypto(metadata *adapter.InboundContext, fragments []qCryptoFrag
 }
 
 func normalizeQUICCrypto(fragments []qCryptoFragment) ([]byte, []qCryptoFragment, error) {
-	if len(fragments) > maxQUICCryptoFragments {
-		return nil, nil, E.New("too many CRYPTO fragments")
+	if len(fragments) > maxQUICCryptoInputFragments {
+		return nil, nil, E.New("too many input CRYPTO fragments")
 	}
 	var inputBytes uint64
 	var end uint64
@@ -397,8 +398,8 @@ func normalizeQUICCrypto(fragments []qCryptoFragment) ([]byte, []qCryptoFragment
 		}
 		payload := bytes.Clone(data[start:end])
 		normalized = append(normalized, qCryptoFragment{
-			offset: uint64(start),
-			length: uint64(end - start),
+			offset:  uint64(start),
+			length:  uint64(end - start),
 			payload: payload,
 		})
 		start = end
