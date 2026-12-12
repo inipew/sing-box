@@ -167,12 +167,15 @@ func TestSkipQUICAckFrameRejectsRangeCountBeyondPacket(t *testing.T) {
 	require.ErrorContains(t, err, "ACK range count")
 }
 
-func TestSkipQUICAckFrameCapsRangeCount(t *testing.T) {
-	payload := make([]byte, 4+1+2*(maxQUICAckRanges+1))
-	payload[0] = 0 // Largest Acknowledged
-	payload[1] = 0 // ACK Delay
+func TestSkipQUICAckFrameAcceptsLargeBoundedRangeCount(t *testing.T) {
+	payload := make([]byte, 4+1+2*4097)
 	payload[2] = 0x50
 	payload[3] = 0x01 // 4097 in a two-byte QUIC varint
+	require.NoError(t, skipQUICAckFrame(bytes.NewReader(payload), false))
+}
+
+func TestSkipQUICAckFrameRejectsHugeRangeCount(t *testing.T) {
+	payload := []byte{0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	err := skipQUICAckFrame(bytes.NewReader(payload), false)
 	require.ErrorContains(t, err, "ACK range count")
 }

@@ -426,7 +426,7 @@ func skipQUICAckFrame(reader *bytes.Reader, ecn bool) error {
 	if err != nil {
 		return err
 	}
-	if ackRangeCount > maxQUICAckRanges || ackRangeCount > uint64(reader.Len()/2) {
+	if reader.Len() == 0 || ackRangeCount > uint64((reader.Len()-1)/2) {
 		return E.New("invalid ACK range count")
 	}
 	if _, err = qtls.ReadUvarint(reader); err != nil { // First ACK Range
