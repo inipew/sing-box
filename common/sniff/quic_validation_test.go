@@ -49,3 +49,11 @@ func TestQUICClientHelloRejectsOverflowingPacketLengthWithoutPanic(t *testing.T)
 	})
 	require.ErrorContains(t, err, "packet length")
 }
+
+func TestQUICClientHelloRejectsHeaderProtectionSampleOutsidePacket(t *testing.T) {
+	// The UDP datagram is padded to 1200 bytes, but the Initial packet's
+	// declared length is too short to contain the full header-protection sample.
+	packet := paddedQUICHeader(0xc0, 0, []byte{19})
+	err := sniff.QUICClientHello(context.Background(), new(adapter.InboundContext), packet)
+	require.ErrorContains(t, err, "header protection sample")
+}

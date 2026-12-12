@@ -2,7 +2,6 @@ package sniff
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto"
 	"crypto/aes"
@@ -21,6 +20,13 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 
 	"golang.org/x/crypto/hkdf"
+)
+
+const (
+	// ClientHello messages are normally small. Keep sniffing bounded even though
+	// QUIC CRYPTO offsets are attacker-controlled 62-bit integers.
+	maxQUICCryptoData      = 64*1024 - 5 // TLS record header uses a uint16 length.
+	maxQUICCryptoFragments = 256
 )
 
 func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, packet []byte) error {
@@ -105,17 +111,18 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 	if packetLen > uint64(len(packet)-hdrLen) {
 		return E.New("invalid packet length")
 	}
-
-	_, err = io.CopyN(io.Discard, reader, 4)
-	if err != nil {
-		return err
+	// The header-protection sample starts four bytes after the packet-number
+	// offset and must be wholly contained in this QUIC packet. Do not let a
+	// truncated/coalesced packet borrow bytes from the following packet.
+	if packetLen < 4+aes.BlockSize {
+		return E.New("packet too short for header protection sample")
 	}
-
-	pnBytes := make([]byte, aes.BlockSize)
-	_, err = io.ReadFull(reader, pnBytes)
-	if err != nil {
-		return err
+	packetEnd := hdrLen + int(packetLen)
+	sampleOffset := hdrLen + 4
+	if sampleOffset > packetEnd || aes.BlockSize > packetEnd-sampleOffset {
+		return E.New("header protection sample exceeds packet boundary")
 	}
+	pnBytes := packet[sampleOffset : sampleOffset+aes.BlockSize]
 
 	var salt []byte
 	switch versionNumber {
@@ -149,8 +156,8 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 		newPacket[hdrLen+i] ^= mask[i+1]
 	}
 	packetNumberLength := newPacket[0]&0x3 + 1
-	if hdrLen+int(packetNumberLength) > int(packetLen)+hdrLen {
-		return os.ErrInvalid
+	if hdrLen+int(packetNumberLength) > packetEnd {
+		return E.New("packet number exceeds packet boundary")
 	}
 	var packetNumber uint32
 	switch packetNumberLength {
@@ -167,7 +174,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 	}
 	extHdrLen := hdrLen + int(packetNumberLength)
 	copy(newPacket[extHdrLen:hdrLen+4], packet[extHdrLen:])
-	data := newPacket[extHdrLen : int(packetLen)+hdrLen]
+	data := newPacket[extHdrLen:packetEnd]
 
 	var keyLabel string
 	var ivLabel string
@@ -264,8 +271,14 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 			if err != nil {
 				return err
 			}
+			if offset > maxQUICCryptoData || length > maxQUICCryptoData-offset {
+				return E.New("CRYPTO frame exceeds sniffing limit")
+			}
 			if length > uint64(decryptedReader.Len()) {
 				return E.New("invalid CRYPTO frame length")
+			}
+			if len(fragments) >= maxQUICCryptoFragments {
+				return E.New("too many CRYPTO fragments")
 			}
 			index := len(decrypted) - decryptedReader.Len()
 			fragments = append(fragments, qCryptoFragment{offset, length, decrypted[index : index+int(length)]})
@@ -299,35 +312,26 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 		return E.New("no CRYPTO frame found")
 	}
 	if metadata.SniffContext != nil {
-		fragments = append(fragments, metadata.SniffContext.([]qCryptoFragment)...)
+		previous, ok := metadata.SniffContext.([]qCryptoFragment)
+		if !ok {
+			return E.New("invalid QUIC sniff context")
+		}
+		if len(previous)+len(fragments) > maxQUICCryptoFragments {
+			return E.New("too many accumulated CRYPTO fragments")
+		}
+		fragments = append(fragments, previous...)
 		metadata.SniffContext = nil
 	}
-	slices.SortFunc(fragments, func(a, b qCryptoFragment) int {
-		return cmp.Compare(a.offset, b.offset)
-	})
-	var frameLen uint64
-	for _, fragment := range fragments {
-		if fragment.offset > frameLen {
-			break
-		}
-		frameLen = max(frameLen, fragment.offset+fragment.length)
+	cryptoData, err := assembleQUICCrypto(fragments)
+	if err != nil {
+		return err
 	}
-	buffer := buf.NewSize(5 + int(frameLen))
+	buffer := buf.NewSize(5 + len(cryptoData))
 	defer buffer.Release()
 	buffer.WriteByte(0x16)
 	binary.Write(buffer, binary.BigEndian, uint16(0x0303))
-	binary.Write(buffer, binary.BigEndian, uint16(frameLen))
-	var index uint64
-	for _, fragment := range fragments {
-		if fragment.offset > index {
-			break
-		}
-		end := fragment.offset + fragment.length
-		if end > index {
-			buffer.Write(fragment.payload[index-fragment.offset:])
-			index = end
-		}
-	}
+	binary.Write(buffer, binary.BigEndian, uint16(len(cryptoData)))
+	buffer.Write(cryptoData)
 	metadata.Protocol = C.ProtocolQUIC
 	fingerprint, err := ja3.Compute(buffer.Bytes())
 	if err != nil {
@@ -342,7 +346,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 			metadata.Client = C.ClientFirefox
 			break
 		}
-		if frameTypeList[0] == frameTypeCrypto && isZero(frameTypeList[1:]) {
+		if len(frameTypeList) > 0 && frameTypeList[0] == frameTypeCrypto && isZero(frameTypeList[1:]) {
 			if len(fingerprint.Versions) == 2 && fingerprint.Versions[0]&ja3.GreaseBitmask == 0x0A0A &&
 				len(fingerprint.EllipticCurves) == 5 && fingerprint.EllipticCurves[0]&ja3.GreaseBitmask == 0x0A0A {
 				metadata.Client = C.ClientSafari
@@ -356,7 +360,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 			}
 		}
 
-		if frameTypeList[len(frameTypeList)-1] == frameTypeCrypto && isZero(frameTypeList[:len(frameTypeList)-1]) {
+		if len(frameTypeList) > 0 && frameTypeList[len(frameTypeList)-1] == frameTypeCrypto && isZero(frameTypeList[:len(frameTypeList)-1]) {
 			metadata.Client = C.ClientQUICGo
 			break
 		}
@@ -375,6 +379,43 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 		break
 	}
 	return nil
+}
+
+func assembleQUICCrypto(fragments []qCryptoFragment) ([]byte, error) {
+	if len(fragments) > maxQUICCryptoFragments {
+		return nil, E.New("too many CRYPTO fragments")
+	}
+	var end uint64
+	for _, fragment := range fragments {
+		if fragment.offset > maxQUICCryptoData || fragment.length > maxQUICCryptoData-fragment.offset {
+			return nil, E.New("CRYPTO fragment exceeds sniffing limit")
+		}
+		if uint64(len(fragment.payload)) != fragment.length {
+			return nil, E.New("invalid CRYPTO fragment payload length")
+		}
+		end = max(end, fragment.offset+fragment.length)
+	}
+	data := make([]byte, int(end))
+	present := make([]bool, int(end))
+	for _, fragment := range fragments {
+		start := int(fragment.offset)
+		for i, value := range fragment.payload {
+			index := start + i
+			if present[index] {
+				if data[index] != value {
+					return nil, E.New("conflicting overlapping CRYPTO fragments")
+				}
+				continue
+			}
+			data[index] = value
+			present[index] = true
+		}
+	}
+	contiguous := 0
+	for contiguous < len(present) && present[contiguous] {
+		contiguous++
+	}
+	return data[:contiguous], nil
 }
 
 func isZero(slices []uint8) bool {
