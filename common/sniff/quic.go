@@ -29,7 +29,6 @@ const (
 	maxQUICCryptoFragments      = 256
 	maxQUICCryptoInputFragments = 2 * maxQUICCryptoFragments
 	maxQUICCryptoInputBytes     = 2 * maxQUICCryptoData
-	maxQUICAckRanges            = 4096
 )
 
 func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, packet []byte) error {
