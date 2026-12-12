@@ -54,6 +54,17 @@ func TestQUICClientHelloRejectsHeaderProtectionSampleOutsidePacket(t *testing.T)
 	// The UDP datagram is padded to 1200 bytes, but the Initial packet's
 	// declared length is too short to contain the full header-protection sample.
 	packet := paddedQUICHeader(0xc0, 0, []byte{19})
+	// Bytes after the declared packet boundary represent a following coalesced
+	// packet. They must not be borrowed for the first packet's sample.
+	copy(packet[29:], []byte{0xc0, 0, 0, 0, 1, 1, 1, 0, 0})
 	err := sniff.QUICClientHello(context.Background(), new(adapter.InboundContext), packet)
 	require.ErrorContains(t, err, "header protection sample")
+}
+
+func TestQUICClientHelloAllowsSampleEndingAtPacketBoundary(t *testing.T) {
+	packet := paddedQUICHeader(0xc0, 0, []byte{20})
+	copy(packet[30:], []byte{0xc0, 0, 0, 0, 1, 1, 1, 0, 0})
+	err := sniff.QUICClientHello(context.Background(), new(adapter.InboundContext), packet)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "header protection sample")
 }

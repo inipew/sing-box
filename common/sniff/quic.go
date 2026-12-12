@@ -25,8 +25,10 @@ import (
 const (
 	// ClientHello messages are normally small. Keep sniffing bounded even though
 	// QUIC CRYPTO offsets are attacker-controlled 62-bit integers.
-	maxQUICCryptoData      = 64*1024 - 5 // TLS record header uses a uint16 length.
-	maxQUICCryptoFragments = 256
+	maxQUICCryptoData         = 65535 // Maximum uint16 TLS record payload length.
+	maxQUICCryptoFragments    = 256
+	maxQUICCryptoInputBytes   = 2 * maxQUICCryptoData
+	maxQUICAckRanges          = 4096
 )
 
 func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, packet []byte) error {
@@ -204,7 +206,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 		frameTypePing            = 0x01
 		frameTypeAck             = 0x02
 		frameTypeAck2            = 0x03
-		frameTypeCrypto          = 0x06
+		frameTypeCrypto             = 0x06
 		frameTypeConnectionClose = 0x1c
 	)
 	var frameTypeList []uint8
@@ -220,45 +222,8 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 		case frameTypePing:
 			continue
 		case frameTypeAck, frameTypeAck2:
-			_, err = qtls.ReadUvarint(decryptedReader) // Largest Acknowledged
-			if err != nil {
+			if err = skipQUICAckFrame(decryptedReader, frameType == frameTypeAck2); err != nil {
 				return err
-			}
-			_, err = qtls.ReadUvarint(decryptedReader) // ACK Delay
-			if err != nil {
-				return err
-			}
-			ackRangeCount, err := qtls.ReadUvarint(decryptedReader) // ACK Range Count
-			if err != nil {
-				return err
-			}
-			_, err = qtls.ReadUvarint(decryptedReader) // First ACK Range
-			if err != nil {
-				return err
-			}
-			for i := 0; i < int(ackRangeCount); i++ {
-				_, err = qtls.ReadUvarint(decryptedReader) // Gap
-				if err != nil {
-					return err
-				}
-				_, err = qtls.ReadUvarint(decryptedReader) // ACK Range Length
-				if err != nil {
-					return err
-				}
-			}
-			if frameType == 0x03 {
-				_, err = qtls.ReadUvarint(decryptedReader) // ECT0 Count
-				if err != nil {
-					return err
-				}
-				_, err = qtls.ReadUvarint(decryptedReader) // ECT1 Count
-				if err != nil {
-					return err
-				}
-				_, err = qtls.ReadUvarint(decryptedReader) // ECN-CE Count
-				if err != nil {
-					return err
-				}
 			}
 		case frameTypeCrypto:
 			var offset uint64
@@ -287,21 +252,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 				return err
 			}
 		case frameTypeConnectionClose:
-			_, err = qtls.ReadUvarint(decryptedReader) // Error Code
-			if err != nil {
-				return err
-			}
-			_, err = qtls.ReadUvarint(decryptedReader) // Frame Type
-			if err != nil {
-				return err
-			}
-			var length uint64
-			length, err = qtls.ReadUvarint(decryptedReader) // Reason Phrase Length
-			if err != nil {
-				return err
-			}
-			_, err = decryptedReader.Seek(int64(length), io.SeekCurrent) // Reason Phrase
-			if err != nil {
+			if err = skipQUICConnectionClose(decryptedReader); err != nil {
 				return err
 			}
 		default:
@@ -311,18 +262,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 	if len(fragments) == 0 && metadata.SniffContext == nil {
 		return E.New("no CRYPTO frame found")
 	}
-	if metadata.SniffContext != nil {
-		previous, ok := metadata.SniffContext.([]qCryptoFragment)
-		if !ok {
-			return E.New("invalid QUIC sniff context")
-		}
-		if len(previous)+len(fragments) > maxQUICCryptoFragments {
-			return E.New("too many accumulated CRYPTO fragments")
-		}
-		fragments = append(fragments, previous...)
-		metadata.SniffContext = nil
-	}
-	cryptoData, err := assembleQUICCrypto(fragments)
+	cryptoData, pendingFragments, err := collectQUICCrypto(metadata, fragments)
 	if err != nil {
 		return err
 	}
@@ -332,12 +272,12 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 	binary.Write(buffer, binary.BigEndian, uint16(0x0303))
 	binary.Write(buffer, binary.BigEndian, uint16(len(cryptoData)))
 	buffer.Write(cryptoData)
-	metadata.Protocol = C.ProtocolQUIC
 	fingerprint, err := ja3.Compute(buffer.Bytes())
 	if err != nil {
-		metadata.SniffContext = fragments
+		metadata.SniffContext = pendingFragments
 		return E.Cause1(ErrNeedMoreData, err)
 	}
+	metadata.Protocol = C.ProtocolQUIC
 	if domain := M.ParseSocksaddrHostPort(fingerprint.ServerName, 0).Fqdn; domain != "" && (domain != metadata.ECHPublicName || !slices.Contains(fingerprint.Extensions, extensionEncryptedClientHello)) {
 		metadata.Domain = domain
 	}
@@ -381,20 +321,46 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 	return nil
 }
 
-func assembleQUICCrypto(fragments []qCryptoFragment) ([]byte, error) {
-	if len(fragments) > maxQUICCryptoFragments {
-		return nil, E.New("too many CRYPTO fragments")
+func collectQUICCrypto(metadata *adapter.InboundContext, fragments []qCryptoFragment) ([]byte, []qCryptoFragment, error) {
+	if metadata.SniffContext != nil {
+		previous, ok := metadata.SniffContext.([]qCryptoFragment)
+		if !ok {
+			return nil, nil, E.New("invalid QUIC sniff context")
+		}
+		if len(previous)+len(fragments) > maxQUICCryptoFragments {
+			return nil, nil, E.New("too many accumulated CRYPTO fragments")
+		}
+		fragments = append(fragments, previous...)
+		metadata.SniffContext = nil
 	}
+	return normalizeQUICCrypto(fragments)
+}
+
+func normalizeQUICCrypto(fragments []qCryptoFragment) ([]byte, []qCryptoFragment, error) {
+	if len(fragments) > maxQUICCryptoFragments {
+		return nil, nil, E.New("too many CRYPTO fragments")
+	}
+	var inputBytes uint64
 	var end uint64
 	for _, fragment := range fragments {
 		if fragment.offset > maxQUICCryptoData || fragment.length > maxQUICCryptoData-fragment.offset {
-			return nil, E.New("CRYPTO fragment exceeds sniffing limit")
+			return nil, nil, E.New("CRYPTO fragment exceeds sniffing limit")
 		}
 		if uint64(len(fragment.payload)) != fragment.length {
-			return nil, E.New("invalid CRYPTO fragment payload length")
+			return nil, nil, E.New("invalid CRYPTO fragment payload length")
+		}
+		inputBytes += fragment.length
+		if inputBytes > maxQUICCryptoInputBytes {
+			return nil, nil, E.New("accumulated CRYPTO payload exceeds sniffing limit")
+		}
+		if fragment.length == 0 {
+			continue
 		}
 		end = max(end, fragment.offset+fragment.length)
 	}
+
+	// A fixed upper bound avoids sparse attacker-controlled allocations. The
+	// bitmap also lets identical retransmissions collapse into one stored copy.
 	data := make([]byte, int(end))
 	present := make([]bool, int(end))
 	for _, fragment := range fragments {
@@ -403,7 +369,7 @@ func assembleQUICCrypto(fragments []qCryptoFragment) ([]byte, error) {
 			index := start + i
 			if present[index] {
 				if data[index] != value {
-					return nil, E.New("conflicting overlapping CRYPTO fragments")
+					return nil, nil, E.New("conflicting overlapping CRYPTO fragments")
 				}
 				continue
 			}
@@ -411,11 +377,94 @@ func assembleQUICCrypto(fragments []qCryptoFragment) ([]byte, error) {
 			present[index] = true
 		}
 	}
+
 	contiguous := 0
 	for contiguous < len(present) && present[contiguous] {
 		contiguous++
 	}
-	return data[:contiguous], nil
+
+	// Persist only unique, contiguous runs. This bounds retained payload memory
+	// by the CRYPTO address space rather than by retransmission count.
+	var normalized []qCryptoFragment
+	for start := 0; start < len(present); {
+		if !present[start] {
+			start++
+			continue
+		}
+		end := start + 1
+		for end < len(present) && present[end] {
+			end++
+		}
+		payload := bytes.Clone(data[start:end])
+		normalized = append(normalized, qCryptoFragment{
+			offset: uint64(start),
+			length: uint64(end - start),
+			payload: payload,
+		})
+		start = end
+	}
+	if len(normalized) > maxQUICCryptoFragments {
+		return nil, nil, E.New("too many normalized CRYPTO fragments")
+	}
+	return data[:contiguous], normalized, nil
+}
+
+func assembleQUICCrypto(fragments []qCryptoFragment) ([]byte, error) {
+	data, _, err := normalizeQUICCrypto(fragments)
+	return data, err
+}
+
+func skipQUICAckFrame(reader *bytes.Reader, ecn bool) error {
+	if _, err := qtls.ReadUvarint(reader); err != nil { // Largest Acknowledged
+		return err
+	}
+	if _, err := qtls.ReadUvarint(reader); err != nil { // ACK Delay
+		return err
+	}
+	ackRangeCount, err := qtls.ReadUvarint(reader)
+	if err != nil {
+		return err
+	}
+	if ackRangeCount > maxQUICAckRanges || ackRangeCount > uint64(reader.Len()/2) {
+		return E.New("invalid ACK range count")
+	}
+	if _, err = qtls.ReadUvarint(reader); err != nil { // First ACK Range
+		return err
+	}
+	for i := uint64(0); i < ackRangeCount; i++ {
+		if _, err = qtls.ReadUvarint(reader); err != nil { // Gap
+			return err
+		}
+		if _, err = qtls.ReadUvarint(reader); err != nil { // ACK Range Length
+			return err
+		}
+	}
+	if ecn {
+		for i := 0; i < 3; i++ {
+			if _, err = qtls.ReadUvarint(reader); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func skipQUICConnectionClose(reader *bytes.Reader) error {
+	if _, err := qtls.ReadUvarint(reader); err != nil { // Error Code
+		return err
+	}
+	if _, err := qtls.ReadUvarint(reader); err != nil { // Triggering Frame Type
+		return err
+	}
+	length, err := qtls.ReadUvarint(reader)
+	if err != nil {
+		return err
+	}
+	if length > uint64(reader.Len()) {
+		return E.New("invalid CONNECTION_CLOSE reason phrase length")
+	}
+	_, err = io.CopyN(io.Discard, reader, int64(length))
+	return err
 }
 
 func isZero(slices []uint8) bool {
