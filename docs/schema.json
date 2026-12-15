@@ -662,9 +662,11 @@
         "external_ui_download_url": {
           "type": "string"
         },
-        "external_ui_download_detour": {
-          "type": "string",
-          "x-tag-reference": "outbound"
+        "external_ui_http_client": {
+          "$ref": "#/$defs/HTTPClientReference"
+        },
+        "external_ui_update_interval": {
+          "$ref": "#/$defs/Duration"
         },
         "secret": {
           "type": "string"
@@ -687,6 +689,10 @@
         },
         "access_control_allow_private_network": {
           "type": "boolean"
+        },
+        "external_ui_download_detour": {
+          "type": "string",
+          "x-tag-reference": "outbound"
         }
       },
       "additionalProperties": false
@@ -870,6 +876,81 @@
         },
         "client_subnet": {
           "$ref": "#/$defs/IPAddressOrPrefix"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DNSGroupActiveProbeOptions": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "interval": {
+          "$ref": "#/$defs/Duration"
+        },
+        "timeout": {
+          "$ref": "#/$defs/Duration"
+        },
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DNSGroupAdvancedOptions": {
+      "type": "object",
+      "properties": {
+        "selection": {
+          "type": "string"
+        },
+        "execution": {
+          "type": "string"
+        },
+        "max_attempts": {
+          "type": "integer"
+        },
+        "max_inflight": {
+          "type": "integer"
+        },
+        "max_concurrent": {
+          "type": "integer"
+        },
+        "hedge_delay": {
+          "$ref": "#/$defs/Duration"
+        },
+        "retry_rcodes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "health": {
+          "$ref": "#/$defs/DNSGroupHealthOptions"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DNSGroupHealthOptions": {
+      "type": "object",
+      "properties": {
+        "window_size": {
+          "type": "integer"
+        },
+        "failure_threshold": {
+          "type": "integer"
+        },
+        "cooldown": {
+          "$ref": "#/$defs/Duration"
+        },
+        "max_cooldown": {
+          "$ref": "#/$defs/Duration"
+        },
+        "active_probe": {
+          "$ref": "#/$defs/DNSGroupActiveProbeOptions"
         }
       },
       "additionalProperties": false
@@ -2056,6 +2137,36 @@
               "examples": [
                 "2001:2::/48"
               ]
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "group"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "servers": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "detour": {
+              "type": "string"
+            },
+            "policy": {
+              "type": "string"
+            },
+            "advanced": {
+              "$ref": "#/$defs/DNSGroupAdvancedOptions"
             }
           },
           "required": [
@@ -10326,6 +10437,15 @@
         },
         "timestamp": {
           "type": "boolean"
+        },
+        "mute_noise": {
+          "type": "boolean"
+        },
+        "mute_patterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -12834,6 +12954,45 @@
           "type": "object",
           "properties": {
             "type": {
+              "const": "fallback"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "outbounds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "url": {
+              "type": "string"
+            },
+            "interval": {
+              "$ref": "#/$defs/Duration"
+            },
+            "idle_timeout": {
+              "$ref": "#/$defs/Duration"
+            },
+            "timeout": {
+              "$ref": "#/$defs/Duration"
+            },
+            "fallback_delay": {
+              "$ref": "#/$defs/Duration"
+            },
+            "interrupt_exist_connections": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
               "const": "http"
             },
             "tag": {
@@ -13511,6 +13670,45 @@
             },
             "realm": {
               "$ref": "#/$defs/Hysteria2Realm"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "load-balance"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "outbounds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "strategy": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "interval": {
+              "$ref": "#/$defs/Duration"
+            },
+            "idle_timeout": {
+              "$ref": "#/$defs/Duration"
+            },
+            "timeout": {
+              "$ref": "#/$defs/Duration"
+            },
+            "interrupt_exist_connections": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -15508,6 +15706,9 @@
               "maximum": 65535
             },
             "idle_timeout": {
+              "$ref": "#/$defs/Duration"
+            },
+            "timeout": {
               "$ref": "#/$defs/Duration"
             },
             "interrupt_exist_connections": {
